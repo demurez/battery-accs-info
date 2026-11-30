@@ -40,6 +40,35 @@ constexpr wchar_t WindowClass[] = L"PeripheralCharge.Window";
 constexpr UINT BatteryReady = WM_APP + 1, TrayEvent = WM_APP + 2, SampleChanged = WM_APP + 3;
 constexpr UINT_PTR AnimationTimer = 1, PlugTimer = 2, DriverTimer = 4, FirstSampleTimer = 5, HistoryTimer = 6, ChargingTimer = 7;
 constexpr int Open = 101, Refresh = 102, Summary = 103, Quit = 104, Publish = 105, InstallDriver = 106;
+constexpr int ToggleStartup = 107, ToggleStartupTray = 108;
+constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t OptionsKey[] = L"Software\\PeripheralCharge";
+
+bool StartupEnabled() {
+    DWORD size{};
+    return RegGetValueW(HKEY_CURRENT_USER,RunKey,L"Battery Monitor",RRF_RT_REG_SZ,nullptr,nullptr,&size)==ERROR_SUCCESS;
+}
+
+bool StartupInTray() {
+    DWORD value=1, size=sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER,OptionsKey,L"StartupInTray",RRF_RT_REG_DWORD,nullptr,&value,&size)!=ERROR_SUCCESS || value!=0;
+}
+
+LSTATUS ChangeStartup(bool changeMode) {
+    if(changeMode){
+        DWORD value=StartupInTray()?0:1;
+        return RegSetKeyValueW(HKEY_CURRENT_USER,OptionsKey,L"StartupInTray",REG_DWORD,&value,sizeof(value));
+    }
+    if(StartupEnabled()) return RegDeleteKeyValueW(HKEY_CURRENT_USER,RunKey,L"Battery Monitor");
+    wchar_t path[MAX_PATH]{};
+    DWORD length=GetModuleFileNameW(nullptr,path,MAX_PATH);
+    if(!length)return GetLastError();
+    if(length>=MAX_PATH)return ERROR_FILENAME_EXCED_RANGE;
+    std::wstring command=L"\""+std::wstring(path)+L"\" --autostart";
+    if(command.size()>=MAX_PATH)return ERROR_FILENAME_EXCED_RANGE;
+    return RegSetKeyValueW(HKEY_CURRENT_USER,RunKey,L"Battery Monitor",REG_SZ,command.c_str(),
+                           DWORD((command.size()+1)*sizeof(wchar_t)));
+}
 constexpr float Width = 536, Top = 119, Row = 116, Bottom = 54, Margin = 26;
 constexpr int InstallWidth = 154, InstallHeight = 32;
 
@@ -216,7 +245,7 @@ public:
         ArmSampleWatch();
         AddTray();
         worker_ = std::thread([this, local = profiles_] { Work(local); });
-        if (!trayOnly || !trayAdded_) ShowWindow(window_, SW_SHOW);
+        if (!trayOnly) ShowWindow(window_, SW_SHOW);
     }
 
     float Height() const { return Top + Row * VisibleRows() + Bottom; }
@@ -269,6 +298,14 @@ public:
             case Open: Reveal(); break;
             case Refresh: Request(); break;
             case Summary: ToggleSummary(); break;
+            case ToggleStartup:
+            case ToggleStartupTray: {
+                auto status=ChangeStartup(LOWORD(w)==ToggleStartupTray);
+                if(status!=ERROR_SUCCESS) MessageBoxW(window_,status==ERROR_FILENAME_EXCED_RANGE?
+                    L"Для автозапуска переместите программу в папку с более коротким путём.":
+                    L"Не удалось сохранить параметры автозапуска.",L"Battery Monitor",MB_OK|MB_ICONERROR);
+                break;
+            }
             case Publish: if (enabled_) SendSummary(true); break;
             case Quit: DestroyWindow(window_); break;
             case InstallDriver:
@@ -1095,6 +1132,11 @@ private:
         AppendMenuW(menu, MF_STRING | (enabled_ ? MF_CHECKED : 0), Summary, L"Сводка в Win+N");
         AppendMenuW(menu, MF_STRING | (enabled_ ? 0 : MF_GRAYED), Publish, L"Показать сводку снова");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        bool startup=StartupEnabled();
+        AppendMenuW(menu, MF_STRING | (startup?MF_CHECKED:0), ToggleStartup, L"Запускать при входе в Windows");
+        AppendMenuW(menu, MF_STRING | (StartupInTray()?MF_CHECKED:0) | (startup?0:MF_GRAYED),
+                    ToggleStartupTray, L"При автозапуске сворачивать в трей");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, Quit, L"Выход");
         POINT point{};
         GetCursorPos(&point);
@@ -1294,13 +1336,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
         if (mode == L"--install-direwolf-driver") return InstallDirewolfDriver();
         if (mode == L"--check-direwolf") return DirewolfPresent() ? 0 : DriverDeviceMissing;
         auto command = std::wstring_view(GetCommandLineW());
-        const bool tray = command.find(L" --tray") != command.npos;
+        const bool tray = mode==L"--tray" || (mode==L"--autostart" && StartupInTray());
         SetCurrentProcessExplicitAppUserModelID(AppId);
         if (command.find(L" --check-summary") != command.npos) return SummaryIsPresent() ? 0 : 3;
         HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\PeripheralCharge.BatteryMonitor");
         DWORD mutexStatus = GetLastError();
         if (singleton && mutexStatus == ERROR_ALREADY_EXISTS) {
-            if (auto other = FindWindowW(WindowClass, nullptr)) PostMessageW(other, WM_COMMAND, Open, 0);
+            if (!tray) {
+                if (auto other = FindWindowW(WindowClass, nullptr)) PostMessageW(other, WM_COMMAND, Open, 0);
+            }
             CloseHandle(singleton);
             return 0;
         }
